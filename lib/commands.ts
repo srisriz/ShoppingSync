@@ -31,6 +31,29 @@ export function parseShopDone(text: string): string | null {
   return shop && shop.split(/\s+/).length <= 4 ? shop : null;
 }
 
+const PLEASE = String.raw`(?:\s+please|\s+pls)?[\s?!.]*$`;
+const ASK = String.raw`(?:(?:send|share|show|what'?s\s+on)\s+(?:me\s+)?)?`;
+const SHOP_LIST = [
+  // "list Costco", "show me the list for Tesco", "shopping list at Lidl"
+  new RegExp(String.raw`^${ASK}(?:the\s+)?(?:shopping\s+)?list\s+(?:for\s+|at\s+|from\s+)?(?:the\s+)?(.+?)${PLEASE}`, "i"),
+  // "Costco list", "send the Tesco shopping list"
+  new RegExp(String.raw`^${ASK}(?:the\s+|my\s+|our\s+)?(.+?)\s+(?:shopping\s+)?list${PLEASE}`, "i"),
+];
+const NOT_A_SHOP = /^(?:the|my|our|shopping|full|whole|entire|complete|grocery|groceries)$/i;
+
+/**
+ * "list Costco", "Costco list", "show me the Tesco list": the list for one shop.
+ * Only a shop name counts (the caller checks), so "list milk" stays an item.
+ */
+export function parseShopList(text: string): string | null {
+  const t = text.replace(/#\w+/g, "").trim();
+  for (const re of SHOP_LIST) {
+    const shop = t.match(re)?.[1]?.replace(/\s+(?:shop|store)$/i, "").trim();
+    if (shop && !NOT_A_SHOP.test(shop) && shop.split(/\s+/).length <= 4) return shop;
+  }
+  return null;
+}
+
 export type ShopMatch<S> =
   | { kind: "one"; shop: S }
   | { kind: "several"; shops: S[] }

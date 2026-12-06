@@ -22,7 +22,9 @@
  *
  * Run:  npm run wa:listen      Stop: Ctrl+C
  */
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import makeWASocket, {
+  BufferJSON,
   DisconnectReason,
   fetchLatestWaWebVersion,
   useMultiFileAuthState,
@@ -89,6 +91,7 @@ function enqueueHere(job: () => Promise<void>): void {
  * previous one has completely finished.
  */
 let queue: Promise<void> = Promise.resolve();
+const WA_DEBUG = !!process.env.WA_DEBUG;
 let waiting = 0;
 
 function enqueue(job: () => Promise<void>): void {
@@ -103,6 +106,7 @@ const seen = new Set<string>(); // message ids handled this run (several can sha
 
 type Sock = ReturnType<typeof makeWASocket>;
 let currentSock: Sock | null = null; // for reacting to queued messages later
+let connected = false;               // between "open" and "close": inbox retries wait for this
 /** Shared across groups: is the local AI up, has the group been told it's napping, is it busy. */
 const botState: BotState = { aiReady: false, napNotified: false, aiBusy: false };
 
@@ -497,7 +501,7 @@ async function connect(): Promise<void> {
   const sock = makeWASocket({
     version,
     auth: state,
-    logger: pino({ level: "silent" }),
+    logger: pino({ level: process.env.WA_DEBUG === "2" ? "debug" : "silent" }),
     browser: ["ShoppingSync", "Chrome", "1.0"],
     markOnlineOnConnect: false,
     syncFullHistory: false,
@@ -511,10 +515,13 @@ async function connect(): Promise<void> {
       qrcode.generate(qr, { small: true });
     }
     if (connection === "open") {
+      connected = true;
       enqueue(() => syncGroups(sock));
+      enqueue(async () => retryInbox());
       enqueue(() => shareBotNumber(sock));
     }
     if (connection === "close") {
+      connected = false;
       const code = (lastDisconnect?.error as { output?: { statusCode?: number } } | undefined)?.output?.statusCode;
       if (code === DisconnectReason.loggedOut) {
         console.error("\n✗ WhatsApp logged this device out. Delete the .wa-session folder and run again to re-link.");
@@ -546,50 +553,129 @@ async function connect(): Promise<void> {
   });
 
   // "notify" = new messages; "append" = messages delivered after being offline.
-  sock.ev.on("messages.upsert", ({ messages }) => {
+  sock.ev.on("messages.upsert", ({ messages, type }) => {
     const ordered = [...messages].sort((a, b) => toSeconds(a.messageTimestamp) - toSeconds(b.messageTimestamp));
     for (const m of ordered) {
-      enqueue(async () => {
-        const jid = m.key.remoteJid;
-        if (!jid?.endsWith("@g.us") || m.key.fromMe || !m.key.id) return;   // groups only
-        if (seen.has(m.key.id)) return;
-        let g = await groupByJid(jid);
-        if (!g) {
-          const meta = await sock.groupMetadata(jid).catch(() => null);
-          g = await ensureGroup(jid, meta?.subject ?? "WhatsApp group");
-          if (!g) return;
-        }
-        const ts = toSeconds(m.messageTimestamp);
-        const msg = m.message?.ephemeralMessage?.message ?? m.message?.viewOnceMessage?.message ?? m.message;
-        const text = msg?.conversation ?? msg?.extendedTextMessage?.text ?? "";
-        const sender = m.pushName ?? "WhatsApp";
-        if (g.status === "pending") {
-          seen.add(m.key.id);
-          const senderNumber = idNumber((m.key as { participantPn?: string }).participantPn ?? m.key.participant);
-          await learnNames(g, senderNumber, sender).catch(() => undefined);
-          if (await activateIfInvited(sock, g)) return;
-          await handleActivation(sock, g, m, text, sender, ts);   // nothing else works until the magic word
-          return;
-        }
-        if (g.status !== "active") return;
-        useGroup(g);
-        if (!groupJid) return;
-        if (ts < (await cursorFor(g.id))) return; // already handled
-        seen.add(m.key.id);
-        if (text) {
-          console.log(`[${sender}] ${text.replace(/\n/g, " / ")}`);
-          try {
-            // The same handling as the demo page: lib/bot/core.ts
-            await handleMessage(botForCurrentGroup(), incoming(m, text, sender));
-          } catch (err) {
-            console.error("    ✗ Could not process:", err instanceof Error ? err.message : err);
-            return; // keep the cursor so it is retried next time
-          }
-        }
-        await saveCursor(ts);
-      });
+      if (WA_DEBUG) {
+        const inner = m.message?.ephemeralMessage?.message ?? m.message;
+        console.log(`  [debug] upsert ${type} jid=${m.key.remoteJid} fromMe=${m.key.fromMe} ts=${toSeconds(m.messageTimestamp)} ` +
+          `stub=${m.messageStubType ?? "-"} keys=${Object.keys(m.message ?? {}).join(",") || "none"} ` +
+          `text=${JSON.stringify((inner?.conversation ?? inner?.extendedTextMessage?.text ?? "").slice(0, 40))} waiting=${waiting}`);
+      }
+      if (!m.key.remoteJid?.endsWith("@g.us") || m.key.fromMe || !m.key.id) continue;   // groups only
+      if (inbox.has(m.key.id) || seen.has(m.key.id)) continue;   // delivered twice
+      inbox.set(m.key.id, { msg: m, tries: 0 });
+      saveInbox();
+      runFromInbox(m.key.id, false);
     }
   });
+}
+
+/**
+ * Handles one group message. True when it is finished with (handled, or deliberately
+ * ignored); false when something failed part-way and it should be tried again.
+ * `retry`: an earlier attempt failed, so it may be older than the group's cursor.
+ */
+async function handleIncoming(sock: Sock, m: WAMessage, retry: boolean): Promise<boolean> {
+  const jid = m.key.remoteJid!, id = m.key.id!;
+  if (seen.has(id)) return true;
+  try {
+    let g = await groupByJid(jid);
+    if (!g) {
+      const meta = await sock.groupMetadata(jid).catch(() => null);
+      g = await ensureGroup(jid, meta?.subject ?? "WhatsApp group");
+      if (!g) return false;
+    }
+    const ts = toSeconds(m.messageTimestamp);
+    const msg = m.message?.ephemeralMessage?.message ?? m.message?.viewOnceMessage?.message ?? m.message;
+    const text = msg?.conversation ?? msg?.extendedTextMessage?.text ?? "";
+    const sender = m.pushName ?? "WhatsApp";
+    if (g.status === "pending") {
+      seen.add(id);
+      const senderNumber = idNumber((m.key as { participantPn?: string }).participantPn ?? m.key.participant);
+      await learnNames(g, senderNumber, sender).catch(() => undefined);
+      if (await activateIfInvited(sock, g)) return true;
+      await handleActivation(sock, g, m, text, sender, ts);   // nothing else works until the magic word
+      return true;
+    }
+    if (g.status !== "active") return true;
+    useGroup(g);
+    if (!groupJid) return true;
+    if (!retry && ts < (await cursorFor(g.id))) {
+      if (WA_DEBUG) console.log(`  [debug] skipped: older than cursor ${await cursorFor(g.id)}`);
+      return true; // already handled
+    }
+    seen.add(id);
+    if (text) {
+      console.log(`${retry ? "↻ " : ""}[${sender}] ${text.replace(/\n/g, " / ")}`);
+      // The same handling as the demo page: lib/bot/core.ts
+      await handleMessage(botForCurrentGroup(), incoming(m, text, sender));
+    }
+    await saveCursor(ts);
+    return true;
+  } catch (err) {
+    seen.delete(id);
+    console.error("    ✗ Could not process:", err instanceof Error ? err.message : err);
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Inbox: every group message is saved to a file as it arrives and removed once handled.
+// WhatsApp never sends a message to the bot twice, so if handling fails part-way (the
+// connection drops, the Mac goes to sleep) this is how the message gets another go,
+// even after a restart. Retrying is safe: an item already on the list isn't added again.
+
+const INBOX_FILE = ".wa-inbox.json";
+const INBOX_MAX_TRIES = 5;
+const INBOX_MAX_AGE_S = 24 * 3600;   // older than a day: too late to act on
+type InboxEntry = { msg: WAMessage; tries: number };
+const inbox = new Map<string, InboxEntry>();
+const inFlight = new Set<string>();   // inbox messages already waiting in the job line
+
+function loadInbox(): void {
+  try {
+    const entries = JSON.parse(readFileSync(INBOX_FILE, "utf8"), BufferJSON.reviver) as InboxEntry[];
+    for (const e of entries) if (e.msg?.key?.id) inbox.set(e.msg.key.id, e);
+    if (inbox.size) console.log(`↻ ${inbox.size} message(s) from last time weren't finished; they'll be tried again`);
+  } catch { /* no inbox yet */ }
+}
+
+function saveInbox(): void {
+  try {
+    writeFileSync(`${INBOX_FILE}.tmp`, JSON.stringify([...inbox.values()], BufferJSON.replacer));
+    renameSync(`${INBOX_FILE}.tmp`, INBOX_FILE);
+  } catch (err) {
+    console.error("    ✗ Could not save the inbox:", err instanceof Error ? err.message : err);
+  }
+}
+
+/** Queues one inbox message; when its job runs it is removed if handled, or kept for another go. */
+function runFromInbox(id: string, retry: boolean): void {
+  if (inFlight.has(id)) return;
+  inFlight.add(id);
+  enqueue(async () => {
+    try {
+      const entry = inbox.get(id);
+      if (!entry || !currentSock || !connected) return;   // offline: kept for when it reconnects
+      const done = await handleIncoming(currentSock, entry.msg, retry || entry.tries > 0);
+      const tooOld = Date.now() / 1000 - toSeconds(entry.msg.messageTimestamp) > INBOX_MAX_AGE_S;
+      if (!done) entry.tries++;
+      if (done || entry.tries >= INBOX_MAX_TRIES || tooOld) {
+        if (!done) console.error(`    ✗ Gave up on a message after ${entry.tries} tries${tooOld ? " (over a day old)" : ""}`);
+        inbox.delete(id);
+      }
+      saveInbox();
+    } finally {
+      inFlight.delete(id);
+    }
+  });
+}
+
+/** Tries again every inbox message that isn't already waiting, oldest first. */
+function retryInbox(): void {
+  const entries = [...inbox.values()].sort((a, b) => toSeconds(a.msg.messageTimestamp) - toSeconds(b.msg.messageTimestamp));
+  for (const e of entries) runFromInbox(e.msg.key.id!, true);
 }
 
 /** Runs a background job once for each active group, switching context each time. */
@@ -624,6 +710,8 @@ async function startAiWorker(): Promise<void> {
     }
   }, 60_000);
   enqueue(backgroundAiWork);
+  // Messages that failed part-way: another go once a minute while connected.
+  setInterval(() => { if (connected && waiting === 0 && inbox.size) retryInbox(); }, 60_000);
   // Groups that never gave the magic word: leave after 24 hours.
   setInterval(() => enqueue(leaveExpiredGroups), 10 * 60_000);
   // Invites created after the bot joined a group: switch those groups on.
@@ -635,6 +723,7 @@ async function startAiWorker(): Promise<void> {
   }, 60_000);
 }
 
+loadInbox();
 startAiWorker().then(connect).catch((err) => {
   console.error(err instanceof Error ? err.message : err);
   process.exit(1);

@@ -13,7 +13,7 @@ import { tidyShopName, type AiShop, type ExtractedActions, type WindowReading } 
 import { formatListMessage, isListRequest } from "../format";
 import { addToWindow, closeWindow, currentWindow, looksLikeQuestion, noteBotLine, updateQuestions } from "./window";
 import { formatReview, formatSummary, HELP_TEXT, isHelpRequest, isReviewRequest, isSummaryRequest, startOfTodayUk } from "../info";
-import { matchShopName, parseAddShop, parseDone, parseReplace, parseShopDone, parseSynonyms, parseTanglishMeans } from "../commands";
+import { matchShopName, parseAddShop, parseDone, parseReplace, parseShopDone, parseShopList, parseSynonyms, parseTanglishMeans } from "../commands";
 import { planReplace, type ReplaceItem } from "../replace";
 import type { Bot, BotItem, IncomingMessage, Preference, QuestionInput, SynonymPairInput } from "./ports";
 import { handleOnboarding, maybeStartOnboarding, setupQuestionText } from "./onboarding";
@@ -136,6 +136,20 @@ async function handleText(bot: Bot, m: IncomingMessage): Promise<void> {
     if (sentId) await bot.store.rememberList(sentId, list.itemIds);
     bot.log(`→ sent the shopping list (${list.itemIds.length} items)`);
     return;
+  }
+  // "list Costco", "Costco list": just that shop's items (only when it really names a shop).
+  const shopListName = parseShopList(english);
+  if (shopListName) {
+    const match = matchShopName(shopListName, await bot.store.shops());
+    if (match.kind !== "none") {
+      const picked = match.kind === "one" ? [match.shop] : match.shops;
+      await reply(bot);
+      const list = await buildListMessage(bot, picked);
+      const sentId = await bot.chat.send(list.text, m);
+      if (sentId) await bot.store.rememberList(sentId, list.itemIds);
+      bot.log(`→ sent the ${picked.map((s) => s.name).join(" + ")} list (${list.itemIds.length} items)`);
+      return;
+    }
   }
   if (isHelpRequest(english)) {
     await reply(bot);
@@ -783,10 +797,17 @@ function whenSaid(iso: string, now: Date): string {
   return `on ${t.toLocaleDateString("en-GB", { ...opts, weekday: "long" })} at ${time}`;
 }
 
-/** The current list as a WhatsApp message, shop by shop, plus the ids of the items on it. */
-export async function buildListMessage(bot: Bot): Promise<{ text: string; itemIds: string[] }> {
-  const [shops, needed] = await Promise.all([bot.store.shops(), bot.store.neededItems()]);
-  return { text: formatListMessage(shops, needed, bot.now()), itemIds: needed.map((i) => i.id) };
+/**
+ * The current list as a WhatsApp message, shop by shop, plus the ids of the items on it.
+ * With `only`, just those shops' items ("list Costco").
+ */
+export async function buildListMessage(bot: Bot, only?: { id: string; name: string }[]): Promise<{ text: string; itemIds: string[] }> {
+  const [shops, allNeeded] = await Promise.all([bot.store.shops(), bot.store.neededItems()]);
+  if (!only) return { text: formatListMessage(shops, allNeeded, bot.now()), itemIds: allNeeded.map((i) => i.id) };
+  const ids = new Set(only.map((s) => s.id));
+  const needed = allNeeded.filter((i) => i.shop_id && ids.has(i.shop_id));
+  const title = `${only.map((s) => s.name).join(" + ")} list`;
+  return { text: formatListMessage(only, needed, bot.now(), Math.random, title), itemIds: needed.map((i) => i.id) };
 }
 
 /**

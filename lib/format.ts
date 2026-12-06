@@ -74,11 +74,14 @@ export function didYouKnow(shops: ListShop[], items: ListItem[], random: () => n
   return `💡 _Did you know ${text}_`;
 }
 
-export function formatListMessage(shops: ListShop[], items: ListItem[], now = new Date(), random: () => number = Math.random): string {
+export function formatListMessage(
+  shops: ListShop[], items: ListItem[], now = new Date(), random: () => number = Math.random,
+  title = "Shopping list",
+): string {
   const when = now.toLocaleString("en-GB", {
     weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", timeZone: "Europe/London",
   });
-  const header = `🛒 *Shopping list* · ${when}`;
+  const header = `🛒 *${title}* · ${when}`;
   if (items.length === 0) return `${header}\n\nNothing to buy right now 🎉`;
 
   const line = (i: ListItem) => `• ${i.name}${i.quantity ? ` (${i.quantity})` : ""}`;

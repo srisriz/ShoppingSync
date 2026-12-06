@@ -11,6 +11,7 @@ next-env.d.ts
 # WhatsApp login session for the local test: never commit
 .wa-session/
 .wa-lists.json
+.wa-inbox.json*
 
 .DS_Store
 .vercel
