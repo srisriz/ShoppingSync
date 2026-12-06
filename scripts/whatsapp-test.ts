@@ -11,7 +11,7 @@
  */
 import makeWASocket, {
   DisconnectReason,
-  fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   useMultiFileAuthState,
 } from "baileys";
 import pino from "pino";
@@ -31,7 +31,7 @@ if (!GROUP_NAME) {
 
 async function connect(): Promise<void> {
   const { state, saveCreds } = await useMultiFileAuthState(".wa-session");
-  const { version } = await fetchLatestBaileysVersion();
+  const { version } = await fetchLatestWaWebVersion({});
 
   const sock = makeWASocket({
     version,

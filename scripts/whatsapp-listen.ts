@@ -24,7 +24,7 @@
  */
 import makeWASocket, {
   DisconnectReason,
-  fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   useMultiFileAuthState,
   type WAMessage,
 } from "baileys";
@@ -493,7 +493,7 @@ async function switchOn(sock: Sock, g: GroupRow, opts: {
 
 async function connect(): Promise<void> {
   const { state, saveCreds } = await useMultiFileAuthState(".wa-session");
-  const { version } = await fetchLatestBaileysVersion();
+  const { version } = await fetchLatestWaWebVersion({});
   const sock = makeWASocket({
     version,
     auth: state,
