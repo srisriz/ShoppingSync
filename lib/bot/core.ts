@@ -198,6 +198,12 @@ async function handleText(bot: Bot, m: IncomingMessage): Promise<void> {
   if (answer && m.quotedFrom !== "bot" && (await currentWindow(bot))) return readContext(bot, m, english);
   if (answer && (await handleAnswer(bot, answer, sender, m.quotedId))) return;
   const done = parseDone(english);
+  // "Done milk, eggs": not a shop but things on the list, so they were bought.
+  if (done?.shop && !looksLikeQuestion(english) && matchShopName(done.shop, await bot.store.shops()).kind === "none" &&
+      namesListedItems(done.shop, await bot.store.neededItems())) {
+    bot.log(`"done ${done.shop}": read as bought`);
+    return handleText(bot, { ...m, text: `got ${done.shop}` });
+  }
   if (done) return handleDone(bot, done.shop, m.quotedId, sender);
   // "Waitrose done": the same, with the shop first (only when it really names one of the shops).
   const shopFirst = parseShopDone(english);
@@ -808,6 +814,18 @@ export async function buildListMessage(bot: Bot, only?: { id: string; name: stri
   const needed = allNeeded.filter((i) => i.shop_id && ids.has(i.shop_id));
   const title = `${only.map((s) => s.name).join(" + ")} list`;
   return { text: formatListMessage(only, needed, bot.now(), Math.random, title), itemIds: needed.map((i) => i.id) };
+}
+
+/**
+ * Does "washing pods, eggs and petrol" name at least one item on the list? A loose check,
+ * so "done for today" stays harmless chat; "got" does the exact matching afterwards.
+ */
+export function namesListedItems(said: string, needed: { name: string }[]): boolean {
+  const clean = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  const parts = said.split(/,|\band\b|&|\+/i).map(clean).filter((p) => p.length >= 3);
+  const names = needed.map((i) => clean(i.name)).filter(Boolean);
+  const within = (a: string, b: string) => ` ${b} `.includes(` ${a} `);   // whole words only: "oil" isn't in "toilet"
+  return parts.some((p) => names.some((n) => within(p, n) || within(n, p)));
 }
 
 /**
